@@ -11,7 +11,7 @@ _PERCENTILES = (0, 1, 5, 10, 25, 50, 75, 80, 90, 95, 99, 100)
 _KEYS = tuple('q%02d' % x for x in _PERCENTILES)
 
 
-def summarize_scores(scores, requested_ratio, n_before, n_after):
+def summarize_scores(scores, requested_ratio, n_before, n_after, *, exact_count=False):
     if (not isinstance(scores, np.ndarray) or scores.ndim != 1 or
             not np.issubdtype(scores.dtype, np.floating)):
         raise ValueError('scores must be a one-dimensional floating array')
@@ -71,10 +71,11 @@ def summarize_scores(scores, requested_ratio, n_before, n_after):
                      count_matches_actual=None, pruned_score_fraction=None)
     n_pruned = int(n_before - n_after)
     if n_before and finite_mask.all():
-        index = int(ratio * (n_before - 1))
-        value = np.sort(scores)[index]
+        index = n_pruned - 1 if exact_count else int(ratio * (n_before - 1))
+        ordered = np.sort(scores)
+        value = ordered[index]
         below, equal, le = int((scores < value).sum()), int((scores == value).sum()), int((scores <= value).sum())
-        matches = le == n_pruned
+        matches = below < n_pruned <= le if exact_count else le == n_pruned
         threshold.update(status='ok', index=index, value_reconstructed=float(value), count_below=below,
                          count_equal=equal, count_le=le, count_matches_actual=matches)
         if not matches: issues.append('threshold_count_mismatch')
@@ -82,7 +83,8 @@ def summarize_scores(scores, requested_ratio, n_before, n_after):
             with np.errstate(all='ignore'):
                 total = np.sum(finite)
                 if total > 0:
-                    threshold['pruned_score_fraction'] = clean(np.sum(scores[scores <= value].astype(np.float64)) / total)
+                    pruned = ordered[:n_pruned] if exact_count else scores[scores <= value]
+                    threshold['pruned_score_fraction'] = clean(np.sum(pruned.astype(np.float64)) / total)
     return dict(n_pruned=n_pruned, actual_ratio=n_pruned / n_before if n_before else None,
                 counts=counts, finite_summary=finite_summary, positive_summary=positive_summary,
                 log10_positive=log_summary, threshold=threshold, issues=issues)
@@ -153,7 +155,15 @@ class PruneScoreLogger:
     def record(self, scores, context, copy_ms):
         if not self.enabled: return
         start = time.perf_counter()
-        stats = summarize_scores(scores, context['requested_ratio'], context['n_before'], context['n_after'])
+        if context.get('score_scope') == 'frozen_candidates':
+            # Recovery ranks only frozen rows. Counts and ratios in rounds.jsonl
+            # still refer to the entire model, as in the original experiments.
+            frozen = context['n_frozen']
+            removed = context['n_before'] - context['n_after']
+            stats = summarize_scores(scores, removed / frozen, frozen, frozen - removed, exact_count=True)
+            stats['actual_ratio'] = removed / context['n_before']
+        else:
+            stats = summarize_scores(scores, context['requested_ratio'], context['n_before'], context['n_after'])
         summary_ms = (time.perf_counter() - start) * 1000
         data = dict(context, schema_version=1, run_id=self.run_id, score_copy_ms=copy_ms, cpu_summary_ms=summary_ms)
         data.update(stats)

@@ -100,6 +100,11 @@ class OptimizationParams(ParamGroup):
         self.adaptive_check_interval = 500
         self.adaptive_max_wait = 2000
         self.adaptive_target_fraction = 0.1
+        self.enable_irp = False
+        self.irp_freeze_interval = 500
+        self.irp_recovery_ratio = 0.4
+        self.irp_prune_score = "speedy"
+        self.irp_recovery_score = "argp"
 
         super().__init__(parser, "Optimization Parameters")
 

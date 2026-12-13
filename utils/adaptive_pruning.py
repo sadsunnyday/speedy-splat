@@ -34,18 +34,19 @@ class AdaptivePruning:
         return None
 
     def decide(self, iteration, count, loss):
+        return self.deletion_count(iteration, count, loss) / count
+
+    def deletion_count(self, iteration, count, loss):
         if not math.isfinite(loss) or count <= 0:
             raise ValueError('Invalid reconstruction loss or Gaussian count')
         if self.target is None:
             self.target = max(1, int(count * self.fraction))
             self.budget = count - self.target
         if count <= self.target:
-            return 0.0
+            return 0
         if self.trigger_reason(iteration, loss) is None:
-            return 0.0
-        remove = min(count - self.target, max(1, self.budget >> (self.round + 1)))
-        # The existing percentile deletion removes at least one point for positive ratios.
-        return remove / count if remove > 0 else 0.0
+            return 0
+        return min(count - self.target, max(1, self.budget >> (self.round + 1)))
 
     def record_prune(self, iteration, loss):
         self.last_iteration = iteration

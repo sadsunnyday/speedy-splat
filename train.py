@@ -25,6 +25,7 @@ from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
 from utils.prune_score_logger import PruneScoreLogger, collect_metadata
 from utils.adaptive_pruning import AdaptivePruning
+from utils.irp import IterativeRecoveryPruning, multiview_scores
 try:
     from torch.utils.tensorboard import SummaryWriter
     TENSORBOARD_FOUND = True
@@ -111,6 +112,13 @@ def training_view_l1(cameras, gaussians, pipe, background):
 
 
 def training(dataset, opt, pipe, testing_iterations, visualize_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from):
+    irp = IterativeRecoveryPruning(opt) if opt.enable_irp else None
+    if irp and irp.recovery_score == "argp":
+        from diff_gaussian_rasterization import GaussianRasterizationSettings
+        if "argp_score" not in GaussianRasterizationSettings._fields:
+            raise RuntimeError("Rebuild the IRP rasterizer: python -m pip install --no-build-isolation "
+                               "--force-reinstall ./submodules/diff-gaussian-rasterization")
+    adaptive = irp or (AdaptivePruning(opt) if opt.adaptive_hard_pruning else None)
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
     gaussians = GaussianModel(dataset.sh_degree)
@@ -121,7 +129,6 @@ def training(dataset, opt, pipe, testing_iterations, visualize_iterations, savin
         model_params, first_iter = checkpoint_data[:2]
         gaussians.restore(model_params, opt)
 
-    adaptive = AdaptivePruning(opt) if opt.adaptive_hard_pruning else None
     if adaptive and checkpoint and first_iter >= adaptive.start:
         raise ValueError("Cannot resume adaptive hard pruning after its start iteration")
 
@@ -203,7 +210,8 @@ def training(dataset, opt, pipe, testing_iterations, visualize_iterations, savin
             if iteration == opt.iterations:
                 progress_bar.close()
 
-            if (iteration in saving_iterations):
+            save_after_irp = irp is not None and iteration >= irp.start
+            if iteration in saving_iterations and not save_after_irp:
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
 
@@ -234,6 +242,8 @@ def training(dataset, opt, pipe, testing_iterations, visualize_iterations, savin
 
             # Optimizer step
             if iteration < opt.iterations:
+                if irp and irp.candidates is not None:
+                    gaussians.mask_frozen_gradients()
                 gaussians.optimizer.step()
                 gaussians.optimizer.zero_grad(set_to_none = True)
 
@@ -242,7 +252,36 @@ def training(dataset, opt, pipe, testing_iterations, visualize_iterations, savin
                 torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
 
             # --- Hard Pruning ---
-            if adaptive:
+            if irp:
+                if irp.should_check(iteration, gaussians.get_xyz.shape[0]):
+                    cameras = scene.getTrainCameras()
+                    begin = torch.cuda.Event(enable_timing=True)
+                    end = torch.cuda.Event(enable_timing=True)
+                    torch.cuda.reset_peak_memory_stats()
+                    begin.record()
+                    result = irp.advance(
+                        iteration, gaussians,
+                        lambda: training_view_l1(cameras, gaussians, pipe, background),
+                        lambda mode: multiview_scores(render, cameras, gaussians, pipe, background, mode),
+                        score_logger if score_logger and score_logger.enabled else None)
+                    end.record()
+                    end.synchronize()
+                    time_ms = begin.elapsed_time(end)
+                    prune_time_min += time_ms / 60000
+                    prune_peak_memory_allocated = torch.cuda.max_memory_allocated() / (1024 ** 2)
+                    prune_peak_memory_reserved = torch.cuda.max_memory_reserved() / (1024 ** 2)
+                    if result is not None and score_logger and score_logger.enabled:
+                        scores, context = result
+                        context.update(train_view_count=len(cameras), score_shape=list(scores.shape),
+                                       score_dtype=str(scores.dtype), prune_cuda_time_ms=time_ms,
+                                       prune_peak_allocated_mib=prune_peak_memory_allocated,
+                                       prune_peak_reserved_mib=prune_peak_memory_reserved)
+                        copy_start = time.perf_counter()
+                        score_array = scores.cpu().numpy()
+                        score_logger.record(score_array, context, (time.perf_counter() - copy_start) * 1000)
+                        del scores, score_array
+                    del result
+            elif adaptive:
                 if adaptive.should_check(iteration, gaussians.get_xyz.shape[0]):
                     cameras = scene.getTrainCameras()
                     current_loss = training_view_l1(cameras, gaussians, pipe, background)
@@ -295,6 +334,9 @@ def training(dataset, opt, pipe, testing_iterations, visualize_iterations, savin
                 prune_peak_memory_reserved = prune_pkg['peak_memory_reserved']
 
             # Log and save
+            if iteration in saving_iterations and save_after_irp:
+                print("\n[ITER {}] Saving Gaussians".format(iteration))
+                scene.save(iteration)
             iter_time = iter_start.elapsed_time(iter_end)
             train_time_ms += iter_time
             train_time_min = train_time_ms / 60_000

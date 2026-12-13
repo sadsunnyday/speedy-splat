@@ -54,6 +54,8 @@ class GaussianModel:
         self.xyz_gradient_accum = torch.empty(0)
         self.denom = torch.empty(0)
         self.optimizer = None
+        self._frozen_indices = None
+        self._frozen_moments = {}
         self.percent_dense = 0
         self.spatial_lr_scale = 0
         self.setup_functions()
@@ -270,6 +272,45 @@ class GaussianModel:
                 optimizable_tensors[group["name"]] = group["params"][0]
         return optimizable_tensors
 
+    @torch.no_grad()
+    def freeze_points(self, indices):
+        """Keep rendering these rows, but park their Adam moments until selection."""
+        if self._frozen_indices is not None:
+            raise RuntimeError("An IRP round is already in progress")
+        self._frozen_indices = indices
+        for group in self.optimizer.param_groups:
+            param = group["params"][0]
+            state = self.optimizer.state.get(param, {})
+            for key in ("exp_avg", "exp_avg_sq"):
+                if key in state:
+                    self._frozen_moments[group["name"], key] = state[key].index_select(0, indices)
+                    state[key].index_fill_(0, indices, 0)
+
+    @torch.no_grad()
+    def mask_frozen_gradients(self):
+        # This model uses Adam without weight decay. Zero moments + zero
+        # gradient leave the parameter rows unchanged, including SH coefficients.
+        if self._frozen_indices is not None:
+            for group in self.optimizer.param_groups:
+                grad = group["params"][0].grad
+                if grad is not None:
+                    grad.index_fill_(0, self._frozen_indices, 0)
+
+    @torch.no_grad()
+    def finish_freeze(self, delete_mask):
+        if self._frozen_indices is None:
+            raise RuntimeError("No IRP round in progress")
+        # Restore in the original index space. prune_points then compacts the
+        # parameters, both moments and all per-point buffers with one mask.
+        for group in self.optimizer.param_groups:
+            param = group["params"][0]
+            for key in ("exp_avg", "exp_avg_sq"):
+                saved = self._frozen_moments.pop((group["name"], key), None)
+                if saved is not None:
+                    self.optimizer.state[param][key].index_copy_(0, self._frozen_indices, saved)
+        self._frozen_indices = None
+        self.prune_points(delete_mask)
+
     def _prune_optimizer(self, mask):
         optimizable_tensors = {}
         for group in self.optimizer.param_groups:
@@ -289,6 +330,8 @@ class GaussianModel:
         return optimizable_tensors
 
     def prune_points(self, mask):
+        if self._frozen_indices is not None:
+            raise RuntimeError("Finish IRP before changing the Gaussian set")
         valid_points_mask = ~mask
         optimizable_tensors = self._prune_optimizer(valid_points_mask)
 
