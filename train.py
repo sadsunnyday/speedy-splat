@@ -110,7 +110,26 @@ def training_view_l1(cameras, gaussians, pipe, background):
                for view in cameras) / len(cameras)
 
 
-def training(dataset, opt, pipe, testing_iterations, visualize_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from):
+def training(dataset, opt, pipe, testing_iterations, visualize_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from,
+             prepare_edge_probe=False):
+    edges = None
+    if opt.edge_loss != "none":
+        from utils.edge_loss import SobelEdges
+        if prepare_edge_probe:
+            raise ValueError("Prepare the shared edge probe without an extra loss")
+        if opt.edge_loss not in ("sobel", "selective"):
+            raise ValueError("--edge_loss must be none, sobel or selective")
+        if not 1 <= opt.edge_start_iter < opt.iterations:
+            raise ValueError("--edge_start_iter must precede the final iteration")
+        if not math.isfinite(opt.edge_weight) or opt.edge_weight <= 0:
+            raise ValueError("--edge_weight must be finite and positive")
+        edges = SobelEdges().cuda()
+        print(f"Edge loss: {opt.edge_loss}, weight={opt.edge_weight}, first iteration={opt.edge_start_iter}")
+    if prepare_edge_probe:
+        from utils.edge_start import final_prune_step
+        split_step = final_prune_step(opt)
+        if not dataset.eval or checkpoint:
+            raise ValueError("Prepare the edge experiment from scratch with --eval")
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
     gaussians = GaussianModel(dataset.sh_degree)
@@ -185,6 +204,14 @@ def training(dataset, opt, pipe, testing_iterations, visualize_iterations, savin
         gt_image = viewpoint_cam.original_image.cuda()
         Ll1 = l1_loss(image, gt_image)
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image))
+        if edges is not None and iteration >= opt.edge_start_iter:
+            edge = edges.loss(image, gt_image, opt.edge_loss)
+            loss = loss + opt.edge_weight * edge
+            if iteration == opt.edge_start_iter or iteration % 1000 == 0:
+                print(f"\n[ITER {iteration}] Edge loss {opt.edge_loss}: {edge.item():.7f} "
+                      f"(weight={opt.edge_weight})", flush=True)
+                if tb_writer:
+                    tb_writer.add_scalar("train_loss_patches/edge_loss", edge.item(), iteration)
         loss.backward()
 
         iter_end.record()
@@ -293,6 +320,12 @@ def training(dataset, opt, pipe, testing_iterations, visualize_iterations, savin
                 prune_time_min += prune_pkg['time_min']
                 prune_peak_memory_allocated = prune_pkg['peak_memory_allocated']
                 prune_peak_memory_reserved = prune_pkg['peak_memory_reserved']
+                if prepare_edge_probe and iteration == split_step:
+                    from utils.edge_start import save_edge_start
+                    save_edge_start(scene, viewpoint_stack, iteration, dataset, opt, pipe)
+                    if tb_writer:
+                        tb_writer.close()
+                    return
 
             # Log and save
             iter_time = iter_start.elapsed_time(iter_end)
@@ -307,6 +340,18 @@ def training(dataset, opt, pipe, testing_iterations, visualize_iterations, savin
                 prune_peak_memory_allocated, prune_peak_memory_reserved,
                 scene, render,
                 (pipe, background))
+
+    if edges is not None and scene.getTestCameras():
+        # Use the same held-out, unquantized image metrics as the 27k experiment.
+        from pathlib import Path
+        from edge_probe import evaluate, save_table
+        from lpipsPyTorch.modules.lpips import LPIPS
+        folder = Path(dataset.model_path)
+        metrics = evaluate(scene.getTestCameras(),
+                           lambda cam: render(cam, gaussians, pipe, background)["render"],
+                           edges, LPIPS("vgg").cuda().eval(), folder)
+        save_table(folder / "metrics.csv", [dict(mode=opt.edge_loss, weight=opt.edge_weight,
+                   start=opt.edge_start_iter, gaussians=len(gaussians.get_xyz), **metrics)])
 
 
 def prepare_output_and_logger(args):
@@ -429,6 +474,8 @@ if __name__ == "__main__":
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--start_checkpoint", type=str, default = None)
+    parser.add_argument("--prepare_edge_probe", action="store_true",
+                        help="Stop immediately after final fixed hard pruning and save a shared fine-tuning state")
     args = parser.parse_args(sys.argv[1:])
     try:
         validate_seed(args.seed)
@@ -445,7 +492,8 @@ if __name__ == "__main__":
     # Start GUI server, configure and run training
     network_gui.init(args.ip, args.port)
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
-    training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.visualize_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from)
+    training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.visualize_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from,
+             prepare_edge_probe=args.prepare_edge_probe)
 
     # All done
     print("\nTraining complete.")
